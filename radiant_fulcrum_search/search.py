@@ -20,6 +20,7 @@ from typing import (
     Union as _Union,
 )
 from urllib.parse import urlparse as _urlparse
+import uuid as _uuid
 
 import fsspec as _fsspec
 import toml as _toml
@@ -113,11 +114,14 @@ def _validate_unique_destinations(
 
 
 def _upload_file(local_path: _Path, dest_uri: str) -> None:
+    token = _uuid.uuid4().hex
     if not _is_remote_uri(dest_uri):
         dest_p = _Path(dest_uri)
         dest_p.parent.mkdir(parents=True, exist_ok=True)
         if local_path.resolve() != dest_p.resolve():
-            tmp_p = dest_p.parent / f".tmp_{_os.getpid()}_{dest_p.name}"
+            tmp_p = (
+                dest_p.parent / f".tmp_{_os.getpid()}_{token}_{dest_p.name}"
+            )
             try:
                 _shutil.copy2(local_path, tmp_p)
                 _os.replace(tmp_p, dest_p)
@@ -130,9 +134,9 @@ def _upload_file(local_path: _Path, dest_uri: str) -> None:
     parent = remote_path.rsplit("/", 1)[0] if "/" in remote_path else ""
     base = remote_path.rsplit("/", 1)[-1]
     tmp_remote = (
-        f"{parent}/.tmp_{_os.getpid()}_{base}"
+        f"{parent}/.tmp_{_os.getpid()}_{token}_{base}"
         if parent
-        else f".tmp_{_os.getpid()}_{base}"
+        else f".tmp_{_os.getpid()}_{token}_{base}"
     )
     try:
         with open(local_path, "rb") as src, fs.open(tmp_remote, "wb") as dst:
