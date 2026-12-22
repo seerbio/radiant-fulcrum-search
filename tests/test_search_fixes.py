@@ -291,6 +291,11 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
                     Path(td) / "out",
                     "radiantDIA",
                 )
+            # Local path vs equivalent file:// URI
+            with self.assertRaisesRegex(ValueError, "collision"):
+                search_mod._validate_unique_destinations(
+                    [p1, p1.as_uri()], None, "radiantDIA"
+                )
 
 
 if __name__ == "__main__":

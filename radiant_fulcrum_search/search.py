@@ -100,11 +100,18 @@ def _validate_unique_destinations(
         dest_folder = out_loc_str or _parent_uri(loc_str)
         sep = "" if dest_folder.endswith("/") else "/"
         dest_result = f"{dest_folder}{sep}{loc_name}.{results_ext}"
-        canon_dest = (
-            dest_result
-            if _is_remote_uri(dest_result)
-            else str(_Path(dest_result).resolve())
-        )
+        parsed_dest = _urlparse(dest_result)
+        if parsed_dest.scheme == "file" and parsed_dest.netloc in (
+            "",
+            "localhost",
+        ):
+            from urllib.parse import unquote as _unquote
+
+            canon_dest = str(_Path(_unquote(parsed_dest.path)).resolve())
+        elif _is_remote_uri(dest_result):
+            canon_dest = dest_result
+        else:
+            canon_dest = str(_Path(dest_result).resolve())
         if canon_dest in seen:
             raise ValueError(
                 f"Output destination collision between {seen[canon_dest]!r} "
