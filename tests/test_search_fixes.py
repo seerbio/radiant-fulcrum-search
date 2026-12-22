@@ -125,7 +125,7 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
         with patch.dict("sys.modules", {"pyspark.resource": fake_resource_mod}), patch.object(
             search_mod._fsspec.core, "url_to_fs", return_value=(fake_fs, "bucket/data/s1.raw.radiantDIA")
         ), patch.object(
-            search_mod, "_stage_readonly_asset", side_effect=lambda uri, cache: uri
+            search_mod, "_stage_readonly_asset", side_effect=lambda uri, cache, **kw: uri
         ), patch.object(
             search_mod, "_execute_radiant"
         ) as mock_exec:
@@ -146,6 +146,13 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
         fake_fs.exists.assert_called_once_with("bucket/data/s1.raw.radiantDIA")
         self.assertEqual(cfg["General"]["threadCount"], 8)
         self.assertIs(spark.sparkContext.last_rdd.resources_seen, sentinel_profile)
+
+    def test_is_remote_uri_file_and_windows_paths(self):
+        self.assertTrue(search_mod._is_remote_uri("file:///tmp/lib.tsv"))
+        self.assertTrue(search_mod._is_remote_uri("s3://bucket/lib.tsv"))
+        self.assertFalse(search_mod._is_remote_uri("C:\\data\\sample.raw"))
+        self.assertFalse(search_mod._is_remote_uri("D:/data/sample.raw"))
+        self.assertFalse(search_mod._is_remote_uri("/tmp/lib.tsv"))
 
 
 if __name__ == "__main__":

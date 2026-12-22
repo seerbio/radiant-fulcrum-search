@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 import hashlib as _hashlib
 import logging as _logging
 import os as _os
+import re as _re
 from os import (
     PathLike as _PathLike,
 )
@@ -36,9 +37,14 @@ from wheely_radiant import (
 _logger = _logging.getLogger(__name__)
 
 
+_WINDOWS_DRIVE_RE = _re.compile(r"^[A-Za-z]:[\\/]")
+
+
 def _is_remote_uri(path_or_uri: _Union[str, _PathLike]) -> bool:
-    scheme = _urlparse(str(path_or_uri)).scheme
-    return bool(scheme and scheme != "file")
+    s = str(path_or_uri)
+    if _WINDOWS_DRIVE_RE.match(s):
+        return False
+    return bool(_urlparse(s).scheme)
 
 
 def _parent_uri(path_or_uri: str) -> str:
@@ -54,17 +60,20 @@ def _dest_exists(path_or_uri: str) -> bool:
     return bool(fs.exists(path))
 
 
-def _stage_readonly_asset(uri: str, cache_dir: _Path) -> str:
-    """Stage a remote URI once per executor node using an atomic rename."""
+def _stage_readonly_asset(
+    uri: str, cache_dir: _Path, *, cache_scope: _Optional[str] = None
+) -> str:
+    """Stage a URI per executor node (scoped to cache_scope when given) via atomic rename."""
     if not _is_remote_uri(uri):
         return str(_Path(uri))
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    scoped_dir = cache_dir / cache_scope if cache_scope else cache_dir
+    scoped_dir.mkdir(parents=True, exist_ok=True)
     digest = _hashlib.sha256(uri.encode("utf-8")).hexdigest()[:16]
     name = _Path(_urlparse(uri).path).name or "asset"
-    target = cache_dir / f"{digest}_{name}"
+    target = scoped_dir / f"{digest}_{name}"
     if target.exists() and target.stat().st_size > 0:
         return str(target)
-    tmp = cache_dir / f".tmp_{digest}_{_os.getpid()}_{name}"
+    tmp = scoped_dir / f".tmp_{digest}_{_os.getpid()}_{name}"
     with _fsspec.open(uri, "rb") as src, open(tmp, "wb") as dst:
         _shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
     _os.replace(tmp, target)
@@ -246,7 +255,7 @@ def _run_spark_distributed(
     results_ext = results_extension or "radiantDIA"
     exec_cores = int(spark.conf.get("spark.executor.cores", "0") or 0)
     if exec_cores <= 0:
-        exec_cores = max(1, min(4, sc.defaultParallelism))
+        exec_cores = 1
 
     if isinstance(config, dict):
         cfg_dict = dict(config)
@@ -263,14 +272,17 @@ def _run_spark_distributed(
     fasta_str = str(fasta)
     exec_str = str(executable)
     out_loc_str = str(output_location) if output_location else ""
+    run_scope = _hashlib.sha256(
+        f"{_time()}:{_os.getpid()}:{lib_str}:{fasta_str}".encode("utf-8")
+    ).hexdigest()[:16]
 
     def _run_partition(items):
         scratch_root = _Path(
             _os.environ.get("SPARK_LOCAL_DIRS", _tempfile.gettempdir()).split(",")[0]
         )
         asset_cache = scratch_root / "radiant_stage_cache"
-        local_lib = _stage_readonly_asset(lib_str, asset_cache)
-        local_fasta = _stage_readonly_asset(fasta_str, asset_cache)
+        local_lib = _stage_readonly_asset(lib_str, asset_cache, cache_scope=run_scope)
+        local_fasta = _stage_readonly_asset(fasta_str, asset_cache, cache_scope=run_scope)
 
         cfg_hash = _hashlib.sha256(cfg_toml_str.encode("utf-8")).hexdigest()[:16]
         asset_cache.mkdir(parents=True, exist_ok=True)
@@ -310,23 +322,29 @@ def _run_spark_distributed(
                     if _is_remote_uri(loc_str):
                         with _fsspec.open(loc_str, "rb") as s, open(local_ms, "wb") as d:
                             _shutil.copyfileobj(s, d, length=8 * 1024 * 1024)
-                    else:
-                        local_ms = _Path(loc_str)
-                    local_out = td_p / "out"
-                    res_p = _execute_radiant(
-                        executable=exec_str,
-                        library=local_lib,
-                        fasta=local_fasta,
-                        config=local_cfg,
-                        location=local_ms,
-                        output_location=local_out,
-                        reuse_existing=False,
-                        results_extension=results_ext,
-                    )
-                    _upload_file(_Path(res_p), dest_result)
                     log_p = local_out / f"{loc_name}.log"
-                    if log_p.exists():
-                        _upload_file(log_p, dest_log)
+                    try:
+                        res_p = _execute_radiant(
+                            executable=exec_str,
+                            library=local_lib,
+                            fasta=local_fasta,
+                            config=local_cfg,
+                            location=local_ms,
+                            output_location=local_out,
+                            reuse_existing=False,
+                            results_extension=results_ext,
+                        )
+                        _upload_file(_Path(res_p), dest_result)
+                    finally:
+                        if log_p.exists():
+                            try:
+                                _upload_file(log_p, dest_log)
+                            except Exception:
+                                _logger.warning(
+                                    "Failed to upload Radiant log to %s",
+                                    dest_log,
+                                    exc_info=True,
+                                )
                 yield (idx, dest_result)
 
     indexed = list(enumerate(str(p) for p in location))
@@ -334,15 +352,12 @@ def _run_spark_distributed(
     rdd = sc.parallelize(indexed, numSlices=n_parts)
 
     is_cluster = not str(sc.master).startswith("local")
-    if is_cluster:
-        try:
-            from pyspark.resource import ResourceProfileBuilder, TaskResourceRequests
+    if is_cluster and exec_cores > 1:
+        from pyspark.resource import ResourceProfileBuilder, TaskResourceRequests
 
-            treq = TaskResourceRequests().cpus(exec_cores)
-            rp = ResourceProfileBuilder().require(treq).build
-            rdd = rdd.withResources(rp)
-        except Exception:
-            _logger.debug("ResourceProfile not applied; falling back to default slot allocation")
+        treq = TaskResourceRequests().cpus(exec_cores)
+        rp = ResourceProfileBuilder().require(treq).build
+        rdd = rdd.withResources(rp)
 
     results = sorted(rdd.mapPartitions(_run_partition).collect(), key=lambda x: x[0])
     return [r[1] for r in results]
