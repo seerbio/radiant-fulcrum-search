@@ -80,15 +80,66 @@ def _stage_readonly_asset(
     return str(target)
 
 
+def _loc_basename(loc_str: str) -> str:
+    if _is_remote_uri(loc_str):
+        return _Path(_urlparse(loc_str).path).name
+    return _Path(loc_str).name
+
+
+def _validate_unique_destinations(
+    locations: _List[_PathLike],
+    output_location: _Optional[_PathLike],
+    results_ext: str,
+) -> None:
+    out_loc_str = str(output_location) if output_location else ""
+    seen: dict = {}
+    for loc in locations:
+        loc_str = str(loc)
+        loc_name = _loc_basename(loc_str)
+        dest_folder = out_loc_str or _parent_uri(loc_str)
+        sep = "" if dest_folder.endswith("/") else "/"
+        dest_result = f"{dest_folder}{sep}{loc_name}.{results_ext}"
+        if dest_result in seen:
+            raise ValueError(
+                f"Output destination collision between {seen[dest_result]!r} "
+                f"and {loc_str!r}: {dest_result!r}"
+            )
+        seen[dest_result] = loc_str
+
+
 def _upload_file(local_path: _Path, dest_uri: str) -> None:
     if not _is_remote_uri(dest_uri):
         dest_p = _Path(dest_uri)
         dest_p.parent.mkdir(parents=True, exist_ok=True)
         if local_path.resolve() != dest_p.resolve():
-            _shutil.copy2(local_path, dest_p)
+            tmp_p = dest_p.parent / f".tmp_{_os.getpid()}_{dest_p.name}"
+            try:
+                _shutil.copy2(local_path, tmp_p)
+                _os.replace(tmp_p, dest_p)
+            except Exception:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+                raise
         return
-    with open(local_path, "rb") as src, _fsspec.open(dest_uri, "wb") as dst:
-        _shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+    fs, remote_path = _fsspec.core.url_to_fs(dest_uri)
+    parent = remote_path.rsplit("/", 1)[0] if "/" in remote_path else ""
+    base = remote_path.rsplit("/", 1)[-1]
+    tmp_remote = (
+        f"{parent}/.tmp_{_os.getpid()}_{base}"
+        if parent
+        else f".tmp_{_os.getpid()}_{base}"
+    )
+    try:
+        with open(local_path, "rb") as src, fs.open(tmp_remote, "wb") as dst:
+            _shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+        fs.mv(tmp_remote, remote_path)
+    except Exception:
+        try:
+            if fs.exists(tmp_remote):
+                fs.rm(tmp_remote)
+        except Exception:
+            pass
+        raise
 
 
 def run_radiant_search(
@@ -205,6 +256,10 @@ def _run_parallel_local(
         with open(config, "r", encoding="utf-8") as f:
             cfg_dict = _toml.load(f)
 
+    _validate_unique_destinations(
+        location, output_location, results_extension or "radiantDIA"
+    )
+
     n_workers = min(max_workers, max(1, len(location)))
     gen_cfg = dict(cfg_dict.get("General") or {})
     cfg_dict["General"] = gen_cfg
@@ -253,6 +308,7 @@ def _run_spark_distributed(
 
     sc = spark.sparkContext
     results_ext = results_extension or "radiantDIA"
+    _validate_unique_destinations(location, output_location, results_ext)
     exec_cores = int(spark.conf.get("spark.executor.cores", "0") or 0)
     if exec_cores <= 0:
         exec_cores = 1
@@ -303,7 +359,7 @@ def _run_spark_distributed(
             _os.replace(tmp_cfg, local_cfg)
 
         for idx, loc_str in items:
-            loc_name = _Path(_urlparse(loc_str).path).name
+            loc_name = _loc_basename(loc_str)
             dest_folder = out_loc_str or _parent_uri(loc_str)
             sep = "" if dest_folder.endswith("/") else "/"
             dest_result = f"{dest_folder}{sep}{loc_name}.{results_ext}"
