@@ -99,12 +99,17 @@ def _validate_unique_destinations(
         dest_folder = out_loc_str or _parent_uri(loc_str)
         sep = "" if dest_folder.endswith("/") else "/"
         dest_result = f"{dest_folder}{sep}{loc_name}.{results_ext}"
-        if dest_result in seen:
+        canon_dest = (
+            dest_result
+            if _is_remote_uri(dest_result)
+            else str(_Path(dest_result).resolve())
+        )
+        if canon_dest in seen:
             raise ValueError(
-                f"Output destination collision between {seen[dest_result]!r} "
-                f"and {loc_str!r}: {dest_result!r}"
+                f"Output destination collision between {seen[canon_dest]!r} "
+                f"and {loc_str!r}: {canon_dest!r}"
             )
-        seen[dest_result] = loc_str
+        seen[canon_dest] = loc_str
 
 
 def _upload_file(local_path: _Path, dest_uri: str) -> None:

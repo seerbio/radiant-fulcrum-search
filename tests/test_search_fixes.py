@@ -272,6 +272,26 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
                 uploaded, ["s3://bucket/out/local_sample.raw.log"]
             )
 
+    def test_validate_unique_destinations_canonicalizes_local_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "data"
+            d.mkdir()
+            p1 = d / "sample.raw"
+            p2 = d / ".." / "data" / "sample.raw"
+            with self.assertRaisesRegex(ValueError, "collision"):
+                search_mod._validate_unique_destinations(
+                    [p1, p2], None, "radiantDIA"
+                )
+            # Same basename from different dirs under a shared output_location
+            d2 = Path(td) / "other"
+            d2.mkdir()
+            with self.assertRaisesRegex(ValueError, "collision"):
+                search_mod._validate_unique_destinations(
+                    [p1, d2 / "sample.raw"],
+                    Path(td) / "out",
+                    "radiantDIA",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
