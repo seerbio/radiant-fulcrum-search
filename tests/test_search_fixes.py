@@ -67,7 +67,8 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
             with patch.object(
                 search_mod,
                 "_execute_radiant",
-                side_effect=lambda **kw: Path(td) / f"{Path(kw['location']).name}.radiantDIA",
+                side_effect=lambda **kw: Path(td)
+                / f"{Path(kw['location']).name}.radiantDIA",
             ):
                 search_mod._run_parallel_local(
                     location=[p1, p2],
@@ -94,7 +95,9 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
 
         self.assertEqual(cfg["General"]["threadCount"], 8)
 
-    def test_spark_remote_uri_reuse_existing_no_mutation_and_resource_profile_property(self):
+    def test_spark_remote_uri_reuse_existing_no_mutation_and_resource_profile_property(
+        self,
+    ):
         cfg = {"General": {"threadCount": 8}}
         spark = _FakeSpark(master="spark://cluster:7077", exec_cores="2")
         fake_fs = MagicMock()
@@ -122,10 +125,16 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
             TaskResourceRequests=_FakeTaskResourceRequests,
         )
 
-        with patch.dict("sys.modules", {"pyspark.resource": fake_resource_mod}), patch.object(
-            search_mod._fsspec.core, "url_to_fs", return_value=(fake_fs, "bucket/data/s1.raw.radiantDIA")
+        with patch.dict(
+            "sys.modules", {"pyspark.resource": fake_resource_mod}
         ), patch.object(
-            search_mod, "_stage_readonly_asset", side_effect=lambda uri, cache, **kw: uri
+            search_mod._fsspec.core,
+            "url_to_fs",
+            return_value=(fake_fs, "bucket/data/s1.raw.radiantDIA"),
+        ), patch.object(
+            search_mod,
+            "_stage_readonly_asset",
+            side_effect=lambda uri, cache, **kw: uri,
         ), patch.object(
             search_mod, "_execute_radiant"
         ) as mock_exec:
@@ -145,7 +154,9 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
         mock_exec.assert_not_called()
         fake_fs.exists.assert_called_once_with("bucket/data/s1.raw.radiantDIA")
         self.assertEqual(cfg["General"]["threadCount"], 8)
-        self.assertIs(spark.sparkContext.last_rdd.resources_seen, sentinel_profile)
+        self.assertIs(
+            spark.sparkContext.last_rdd.resources_seen, sentinel_profile
+        )
 
     def test_is_remote_uri_file_and_windows_paths(self):
         self.assertTrue(search_mod._is_remote_uri("file:///tmp/lib.tsv"))
@@ -153,6 +164,113 @@ class TestRadiantFulcrumSearch12Fixes(unittest.TestCase):
         self.assertFalse(search_mod._is_remote_uri("C:\\data\\sample.raw"))
         self.assertFalse(search_mod._is_remote_uri("D:/data/sample.raw"))
         self.assertFalse(search_mod._is_remote_uri("/tmp/lib.tsv"))
+
+    def test_spark_local_input_remote_output_and_failure_log_upload(self):
+        cfg = {"General": {"threadCount": 8}}
+        spark = _FakeSpark(master="local[2]", exec_cores="0")
+        spark.sparkContext.defaultParallelism = 16
+        seen_exec = {}
+        uploaded = []
+
+        with tempfile.TemporaryDirectory() as td:
+            local_in = Path(td) / "local_sample.raw"
+            local_in.write_text("raw")
+            fake_out_root = "s3://bucket/out"
+
+            def _ok_exec(**kw):
+                seen_exec.update(kw)
+                out_dir = Path(kw["output_location"])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                res_p = out_dir / f"{Path(kw['location']).name}.radiantDIA"
+                log_p = out_dir / f"{Path(kw['location']).name}.log"
+                res_p.write_text("ok")
+                log_p.write_text("log ok")
+                return res_p
+
+            with patch.object(
+                search_mod,
+                "_stage_readonly_asset",
+                side_effect=lambda uri, cache, **kw: uri,
+            ), patch.object(
+                search_mod, "_execute_radiant", side_effect=_ok_exec
+            ), patch.object(
+                search_mod,
+                "_upload_file",
+                side_effect=lambda src, dst: uploaded.append(
+                    (Path(src).name, dst)
+                ),
+            ):
+                out = search_mod._run_spark_distributed(
+                    location=[str(local_in)],
+                    library="/tmp/lib.tsv",
+                    fasta="/tmp/db.fasta",
+                    config=cfg,
+                    executable="RadiantDIA",
+                    output_location=fake_out_root,
+                    reuse_existing=False,
+                    results_extension="radiantDIA",
+                    spark=spark,
+                )
+
+            self.assertEqual(Path(seen_exec["location"]), local_in)
+            self.assertTrue(Path(seen_exec["output_location"]).name == "out")
+            self.assertEqual(
+                out, ["s3://bucket/out/local_sample.raw.radiantDIA"]
+            )
+            self.assertEqual(
+                uploaded,
+                [
+                    (
+                        "local_sample.raw.radiantDIA",
+                        "s3://bucket/out/local_sample.raw.radiantDIA",
+                    ),
+                    (
+                        "local_sample.raw.log",
+                        "s3://bucket/out/local_sample.raw.log",
+                    ),
+                ],
+            )
+            # exec_cores defaults to 1 (not defaultParallelism=16)
+            staged_cfg = Path(seen_exec["config"]).read_text(encoding="utf-8")
+            self.assertIn("threadCount = 1", staged_cfg)
+
+            # Failure path must still upload the log in finally and re-raise
+            uploaded.clear()
+
+            def _fail_exec(**kw):
+                out_dir = Path(kw["output_location"])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{Path(kw['location']).name}.log").write_text(
+                    "boom"
+                )
+                raise RuntimeError("radiant failed")
+
+            with patch.object(
+                search_mod,
+                "_stage_readonly_asset",
+                side_effect=lambda uri, cache, **kw: uri,
+            ), patch.object(
+                search_mod, "_execute_radiant", side_effect=_fail_exec
+            ), patch.object(
+                search_mod,
+                "_upload_file",
+                side_effect=lambda src, dst: uploaded.append(dst),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "radiant failed"):
+                    search_mod._run_spark_distributed(
+                        location=[str(local_in)],
+                        library="/tmp/lib.tsv",
+                        fasta="/tmp/db.fasta",
+                        config=cfg,
+                        executable="RadiantDIA",
+                        output_location=fake_out_root,
+                        reuse_existing=False,
+                        results_extension="radiantDIA",
+                        spark=spark,
+                    )
+            self.assertEqual(
+                uploaded, ["s3://bucket/out/local_sample.raw.log"]
+            )
 
 
 if __name__ == "__main__":

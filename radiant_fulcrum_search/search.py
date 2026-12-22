@@ -278,17 +278,27 @@ def _run_spark_distributed(
 
     def _run_partition(items):
         scratch_root = _Path(
-            _os.environ.get("SPARK_LOCAL_DIRS", _tempfile.gettempdir()).split(",")[0]
+            _os.environ.get("SPARK_LOCAL_DIRS", _tempfile.gettempdir()).split(
+                ","
+            )[0]
         )
         asset_cache = scratch_root / "radiant_stage_cache"
-        local_lib = _stage_readonly_asset(lib_str, asset_cache, cache_scope=run_scope)
-        local_fasta = _stage_readonly_asset(fasta_str, asset_cache, cache_scope=run_scope)
+        local_lib = _stage_readonly_asset(
+            lib_str, asset_cache, cache_scope=run_scope
+        )
+        local_fasta = _stage_readonly_asset(
+            fasta_str, asset_cache, cache_scope=run_scope
+        )
 
-        cfg_hash = _hashlib.sha256(cfg_toml_str.encode("utf-8")).hexdigest()[:16]
+        cfg_hash = _hashlib.sha256(cfg_toml_str.encode("utf-8")).hexdigest()[
+            :16
+        ]
         asset_cache.mkdir(parents=True, exist_ok=True)
         local_cfg = asset_cache / f"{cfg_hash}.radiantConfig"
         if not local_cfg.exists():
-            tmp_cfg = asset_cache / f".tmp_{cfg_hash}_{_os.getpid()}.radiantConfig"
+            tmp_cfg = (
+                asset_cache / f".tmp_{cfg_hash}_{_os.getpid()}.radiantConfig"
+            )
             tmp_cfg.write_text(cfg_toml_str, encoding="utf-8")
             _os.replace(tmp_cfg, local_cfg)
 
@@ -316,12 +326,19 @@ def _run_spark_distributed(
                 )
                 yield (idx, str(res_p))
             else:
-                with _tempfile.TemporaryDirectory(prefix="radiant_task_") as td:
+                with _tempfile.TemporaryDirectory(
+                    prefix="radiant_task_"
+                ) as td:
                     td_p = _Path(td)
-                    local_ms = td_p / loc_name
                     if _is_remote_uri(loc_str):
-                        with _fsspec.open(loc_str, "rb") as s, open(local_ms, "wb") as d:
+                        local_ms = td_p / loc_name
+                        with _fsspec.open(loc_str, "rb") as s, open(
+                            local_ms, "wb"
+                        ) as d:
                             _shutil.copyfileobj(s, d, length=8 * 1024 * 1024)
+                    else:
+                        local_ms = _Path(loc_str)
+                    local_out = td_p / "out"
                     log_p = local_out / f"{loc_name}.log"
                     try:
                         res_p = _execute_radiant(
@@ -353,13 +370,18 @@ def _run_spark_distributed(
 
     is_cluster = not str(sc.master).startswith("local")
     if is_cluster and exec_cores > 1:
-        from pyspark.resource import ResourceProfileBuilder, TaskResourceRequests
+        from pyspark.resource import (
+            ResourceProfileBuilder,
+            TaskResourceRequests,
+        )
 
         treq = TaskResourceRequests().cpus(exec_cores)
         rp = ResourceProfileBuilder().require(treq).build
         rdd = rdd.withResources(rp)
 
-    results = sorted(rdd.mapPartitions(_run_partition).collect(), key=lambda x: x[0])
+    results = sorted(
+        rdd.mapPartitions(_run_partition).collect(), key=lambda x: x[0]
+    )
     return [r[1] for r in results]
 
 

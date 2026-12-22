@@ -1,6 +1,7 @@
 """
 `test_search` -- unit tests for `radiant_fulcrum_search.search`
 """
+
 import os
 import stat
 from pathlib import Path
@@ -59,7 +60,11 @@ def test_run_radiant_search_modes(tmp_path: Path, mode: str):
         inputs.append(f)
     out_dir = tmp_path / f"out_{mode}"
 
-    spark = SparkSession.builder.master("local[2]").appName("test-search").getOrCreate()
+    spark = (
+        SparkSession.builder.master("local[2]")
+        .appName("test-search")
+        .getOrCreate()
+    )
     try:
         ds = run_radiant_search(
             location=inputs,
