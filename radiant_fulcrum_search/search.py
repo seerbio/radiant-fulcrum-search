@@ -41,6 +41,19 @@ def _is_remote_uri(path_or_uri: _Union[str, _PathLike]) -> bool:
     return bool(scheme and scheme != "file")
 
 
+def _parent_uri(path_or_uri: str) -> str:
+    if not _is_remote_uri(path_or_uri):
+        return str(_Path(path_or_uri).parent)
+    return path_or_uri.rstrip("/").rsplit("/", 1)[0]
+
+
+def _dest_exists(path_or_uri: str) -> bool:
+    if not _is_remote_uri(path_or_uri):
+        return _Path(path_or_uri).exists()
+    fs, path = _fsspec.core.url_to_fs(path_or_uri)
+    return bool(fs.exists(path))
+
+
 def _stage_readonly_asset(uri: str, cache_dir: _Path) -> str:
     """Stage a remote URI once per executor node using an atomic rename."""
     if not _is_remote_uri(uri):
@@ -184,7 +197,8 @@ def _run_parallel_local(
             cfg_dict = _toml.load(f)
 
     n_workers = min(max_workers, max(1, len(location)))
-    gen_cfg = cfg_dict.setdefault("General", {})
+    gen_cfg = dict(cfg_dict.get("General") or {})
+    cfg_dict["General"] = gen_cfg
     total_threads = int(gen_cfg.get("threadCount") or (_os.cpu_count() or 1))
     gen_cfg["threadCount"] = max(1, total_threads // n_workers)
 
@@ -240,7 +254,9 @@ def _run_spark_distributed(
         with _fsspec.open(str(config), "r") as f:
             cfg_dict = _toml.load(f)
 
-    cfg_dict.setdefault("General", {})["threadCount"] = exec_cores
+    gen_cfg = dict(cfg_dict.get("General") or {})
+    gen_cfg["threadCount"] = exec_cores
+    cfg_dict["General"] = gen_cfg
     cfg_toml_str = _toml.dumps(cfg_dict)
 
     lib_str = str(library)
@@ -266,15 +282,14 @@ def _run_spark_distributed(
 
         for idx, loc_str in items:
             loc_name = _Path(_urlparse(loc_str).path).name
-            dest_folder = out_loc_str or str(_Path(loc_str).parent)
+            dest_folder = out_loc_str or _parent_uri(loc_str)
             sep = "" if dest_folder.endswith("/") else "/"
             dest_result = f"{dest_folder}{sep}{loc_name}.{results_ext}"
             dest_log = f"{dest_folder}{sep}{loc_name}.log"
 
-            if reuse_existing and not _is_remote_uri(dest_result):
-                if _Path(dest_result).exists():
-                    yield (idx, dest_result)
-                    continue
+            if reuse_existing and _dest_exists(dest_result):
+                yield (idx, dest_result)
+                continue
 
             if not _is_remote_uri(loc_str) and not _is_remote_uri(dest_folder):
                 res_p = _execute_radiant(
@@ -324,7 +339,7 @@ def _run_spark_distributed(
             from pyspark.resource import ResourceProfileBuilder, TaskResourceRequests
 
             treq = TaskResourceRequests().cpus(exec_cores)
-            rp = ResourceProfileBuilder().require(treq).build()
+            rp = ResourceProfileBuilder().require(treq).build
             rdd = rdd.withResources(rp)
         except Exception:
             _logger.debug("ResourceProfile not applied; falling back to default slot allocation")
